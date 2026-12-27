@@ -1,0 +1,125 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Yiggle\Hive\Payment\Infrastructure\Sulu;
+
+use Symfony\Contracts\Translation\TranslatorInterface;
+use Yiggle\Hive\Ordering\Application\Refund\RefundableLines;
+use Yiggle\Hive\Ordering\Domain\Repository\OrderRepositoryInterface;
+use Yiggle\Hive\Payment\Domain\Mail\StatusMailType;
+use Yiggle\Hive\Payment\Domain\Model\PaymentStatus;
+use Yiggle\Hive\Payment\Domain\Model\SubmissionPaymentInterface;
+use Yiggle\Hive\Payment\Domain\Repository\SubmissionPaymentRepositoryInterface;
+use Yiggle\Hive\Shared\Application\Money\MoneyFormatter;
+use Yiggle\Hive\Submission\Application\Admin\NoticeTone;
+use Yiggle\Hive\Submission\Application\Admin\SubmissionDetailSection;
+use Yiggle\Hive\Submission\Application\Admin\SubmissionSectionsInterface;
+use Yiggle\Hive\Submission\Application\Admin\SubmissionTimelineInterface;
+use Yiggle\Hive\Submission\Application\Admin\TimelineEvent;
+use Yiggle\Hive\Submission\Domain\Model\SubmissionInterface;
+
+/**
+ * @internal
+ */
+final readonly class PaymentSubmissionDetailContributor implements SubmissionSectionsInterface, SubmissionTimelineInterface
+{
+    public const string REFUND_ROUTE = 'hive_refund';
+
+    public const string REFUND_DIALOG = 'refund';
+
+    public const string OFFLINE_PAYMENT_ROUTE = 'hive_offline_payment';
+
+    public const string OFFLINE_PAYMENT_UNDO_ROUTE = 'hive_offline_payment_undo';
+
+    public const string OFFLINE_PAYMENT_DIALOG = 'offline_payment';
+
+    private const string DOMAIN = 'admin';
+
+    public function __construct(
+        private SubmissionPaymentRepositoryInterface $payments,
+        private OrderRepositoryInterface $orders,
+        private MoneyFormatter $money,
+        private TranslatorInterface $translator,
+        private PaymentMoneySection $moneySection,
+        private ?RefundableLines $refundableLines = null,
+    ) {
+    }
+
+    #[\Override]
+    public function sections(SubmissionInterface $submission, string $locale): array
+    {
+        $payment = $this->payments->latestOf($submission);
+        $order = $this->orders->findBySubmission($submission);
+
+        $sections = [];
+        $notice = $payment === null ? null : $this->paymentNotice($submission, $payment, $locale);
+        if ($notice !== null) {
+            $sections[] = $notice;
+        }
+        if ($order?->getCustomer()->isTaxIdCheckPending() === true) {
+            $sections[] = SubmissionDetailSection::notice(NoticeTone::Pending, $this->trans('vat_number_pending', [], $locale));
+        }
+        $refunds = $order === null ? null : $this->refundableLines?->amounts($order);
+        if ($order !== null && $refunds !== null && $refunds['pending'] > 0) {
+            $sections[] = SubmissionDetailSection::notice(NoticeTone::Pending, $this->trans('notice.refund_pending', [
+                '%amount%' => $this->money->format($refunds['pending'], $order->getCurrency(), $locale),
+            ], $locale));
+        }
+        if ($order !== null) {
+            $sections[] = $this->moneySection->of($order, $payment, $refunds['refunded'] ?? 0, $locale);
+        }
+
+        return $sections;
+    }
+
+    #[\Override]
+    public function events(SubmissionInterface $submission): array
+    {
+        $events = [];
+        foreach ($this->payments->paymentsOf($submission) as $payment) {
+            foreach ([
+                'payment_started' => $payment->getStartedAt(),
+                'paid' => $payment->getPaidAt(),
+                'refunded' => $payment->getRefundedAt(),
+            ] as $label => $at) {
+                if ($at !== null) {
+                    $events[] = new TimelineEvent('yiggle_hive.submission.timeline.' . $label, $at);
+                }
+            }
+        }
+
+        return $events;
+    }
+
+    private function paymentNotice(SubmissionInterface $submission, SubmissionPaymentInterface $payment, string $locale): ?SubmissionDetailSection
+    {
+        return match ($payment->getStatus()) {
+            PaymentStatus::Open, PaymentStatus::Pending => $this->awaitingPaymentNotice($submission, $locale),
+            PaymentStatus::Failed => SubmissionDetailSection::notice(NoticeTone::Problem, $this->trans('notice.payment_failed', [], $locale)),
+            PaymentStatus::Cancelled, PaymentStatus::Expired => SubmissionDetailSection::notice(NoticeTone::Problem, $this->trans('notice.payment_stopped', [], $locale)),
+            PaymentStatus::ChargedBack => SubmissionDetailSection::notice(NoticeTone::Problem, $this->trans('notice.payment_charged_back', [], $locale)),
+            PaymentStatus::Completed, PaymentStatus::Refunded => null,
+        };
+    }
+
+    private function awaitingPaymentNotice(SubmissionInterface $submission, string $locale): ?SubmissionDetailSection
+    {
+        $reminder = $submission->getForm()->getMailSettings()->getStatusMail(StatusMailType::PaymentReminder);
+        if (! $reminder->enabled) {
+            return null;
+        }
+
+        return SubmissionDetailSection::notice(NoticeTone::Pending, $this->trans('notice.awaiting_payment', [
+            '%hours%' => $reminder->afterHours,
+        ], $locale));
+    }
+
+    /**
+     * @param array<string, int|string> $parameters
+     */
+    private function trans(string $key, array $parameters, string $locale): string
+    {
+        return $this->translator->trans('yiggle_hive.submission.inbox.detail.' . $key, $parameters, self::DOMAIN, $locale);
+    }
+}

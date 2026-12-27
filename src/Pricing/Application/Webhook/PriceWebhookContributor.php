@@ -1,0 +1,72 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Yiggle\Hive\Pricing\Application\Webhook;
+
+use Yiggle\Hive\Form\Domain\Condition\ConditionEvaluatorInterface;
+use Yiggle\Hive\Form\Domain\Receipt\ReceiptInterface;
+use Yiggle\Hive\Form\Domain\Receipt\ReceiptLine;
+use Yiggle\Hive\Notification\Application\Webhook\Payload\WebhookPayloadContributorInterface;
+use Yiggle\Hive\Shared\Domain\Tax\TaxBreakdownRow;
+use Yiggle\Hive\Submission\Application\Receipt\SubmissionReceiptsInterface;
+use Yiggle\Hive\Submission\Domain\Model\SubmissionInterface;
+
+/**
+ * @internal
+ */
+final readonly class PriceWebhookContributor implements WebhookPayloadContributorInterface
+{
+    public function __construct(
+        private ConditionEvaluatorInterface $conditions,
+        private SubmissionReceiptsInterface $receipts,
+    ) {
+    }
+
+    #[\Override]
+    public function submissionFields(SubmissionInterface $submission): array
+    {
+        return [
+            'currency' => $submission->getCurrency(),
+            'totalMinor' => $submission->getTotalAmountMinor() ?? $this->receipt($submission)->getTotalMinor(),
+        ];
+    }
+
+    #[\Override]
+    public function sections(SubmissionInterface $submission): array
+    {
+        $receipt = $this->receipt($submission);
+
+        return [
+            'receipt' => [
+                'currency' => $receipt->getCurrency(),
+                'lines' => array_map(static fn (ReceiptLine $line): array => [
+                    'label' => $line->label,
+                    'description' => $line->description,
+                    'group' => $line->groupTitle,
+                    'item' => $line->itemTitle,
+                    'quantity' => $line->quantity,
+                    'itemReference' => $line->itemReference,
+                    'amountMinor' => $line->amountMinor,
+                ], $receipt->getLines()),
+                'subtotalMinor' => $receipt->getSubtotalMinor(),
+                'vat' => array_map(static fn (TaxBreakdownRow $row): array => [
+                    'rate' => $row->isExempt() ? 'exempt' : $row->getPercentage(),
+                    'jurisdiction' => $row->jurisdiction->code(),
+                    'scheme' => $row->scheme->value,
+                    'name' => $row->taxName,
+                    'netMinor' => $row->netMinor,
+                    'vatMinor' => $row->taxMinor,
+                ], $receipt->getVatBreakdown()),
+                'totalMinor' => $receipt->getTotalMinor(),
+            ],
+        ];
+    }
+
+    private function receipt(SubmissionInterface $submission): ReceiptInterface
+    {
+        $data = $submission->getData();
+
+        return $this->receipts->of($submission, $this->conditions->visibleFields($submission->getForm(), $data)->filter($data));
+    }
+}

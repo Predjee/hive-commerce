@@ -1,0 +1,152 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Yiggle\Hive\Tax\Application;
+
+use Symfony\Contracts\Service\ResetInterface;
+use Yiggle\Hive\Shared\Domain\Tax\TaxCategory;
+use Yiggle\Hive\Tax\Domain\Repository\TaxRateEntryRepositoryInterface;
+
+/**
+ * The rate with the latest start on or before the date applies; on a tie the administrator's.
+ *
+ * @internal
+ * @phpstan-type BundledRates array<string, array<string, list<array{since: string, rate: int}>>>
+ */
+final class TaxRates implements ResetInterface
+{
+    public const string BUNDLED_SOURCE = 'European Commission, Taxes in Europe Database';
+
+    public const string OUTSIDE_EU_SOURCE = 'HM Revenue & Customs, Norwegian Tax Administration, Swiss Federal Tax Administration';
+
+    public const string ADMINISTRATOR_SOURCE = 'administrator';
+
+    private const string BUNDLED_FILE = __DIR__ . '/../../../config/tax/rates.php';
+
+    private const string OUTSIDE_EU_FILE = __DIR__ . '/../../../config/tax/rates-outside-eu.php';
+
+    /**
+     * @var array<string, list<ScheduledTaxRate>>|null
+     */
+    private ?array $schedules = null;
+
+    /**
+     * @param BundledRates|null $bundled null reads the data shipped with the bundle, for the EU and outside it
+     */
+    public function __construct(
+        private readonly ?TaxRateEntryRepositoryInterface $entries = null,
+        private readonly ?array $bundled = null,
+    ) {
+    }
+
+    public function rateFor(string $country, TaxCategory $category, \DateTimeImmutable $date): ?ScheduledTaxRate
+    {
+        $day = $date->setTime(0, 0);
+        $applies = null;
+        foreach ($this->schedules()[$country . '|' . $category->value] ?? [] as $rate) {
+            if ($rate->since <= $day) {
+                $applies = $rate;
+            }
+        }
+
+        return $applies;
+    }
+
+    /**
+     * Oldest first; on the same start date the one that applies comes last.
+     *
+     * @return list<ScheduledTaxRate>
+     */
+    public function schedule(string $country, TaxCategory $category): array
+    {
+        return $this->schedules()[$country . '|' . $category->value] ?? [];
+    }
+
+    /**
+     * A Messenger worker lives long; it reads administrators' entries again for every message.
+     */
+    #[\Override]
+    public function reset(): void
+    {
+        $this->schedules = null;
+    }
+
+    /**
+     * @return array<string, list<ScheduledTaxRate>> sorted by start date, administrators' entries after bundled ones
+     */
+    private function schedules(): array
+    {
+        return $this->schedules ??= $this->sorted($this->withEntries($this->bundledSchedules()));
+    }
+
+    /**
+     * @return array<string, list<ScheduledTaxRate>>
+     */
+    private function bundledSchedules(): array
+    {
+        $bundled = $this->bundled === null
+            ? [
+                self::BUNDLED_SOURCE => self::read(self::BUNDLED_FILE),
+                self::OUTSIDE_EU_SOURCE => self::read(self::OUTSIDE_EU_FILE),
+            ]
+            : [
+                self::BUNDLED_SOURCE => $this->bundled,
+            ];
+        $schedules = [];
+        foreach ($bundled as $source => $countries) {
+            foreach ($countries as $country => $categories) {
+                foreach ($categories as $category => $rates) {
+                    $schedules[$country . '|' . $category] = [
+                        ...$schedules[$country . '|' . $category] ?? [],
+                        ...array_map(static fn (array $rate): ScheduledTaxRate => new ScheduledTaxRate($rate['rate'] * 100, new \DateTimeImmutable($rate['since']), $source), $rates),
+                    ];
+                }
+            }
+        }
+
+        return $schedules;
+    }
+
+    /**
+     * @param array<string, list<ScheduledTaxRate>> $schedules
+     * @return array<string, list<ScheduledTaxRate>>
+     */
+    private function withEntries(array $schedules): array
+    {
+        foreach ($this->entries?->findAll() ?? [] as $entry) {
+            $schedules[$entry->getCountry() . '|' . $entry->getCategory()->value][] = new ScheduledTaxRate(
+                $entry->getRatePpm(),
+                $entry->getValidFrom(),
+                self::ADMINISTRATOR_SOURCE,
+                true,
+                $entry->getId(),
+            );
+        }
+
+        return $schedules;
+    }
+
+    /**
+     * By start date, an administrator's entry after a bundled one of the same day.
+     *
+     * @param array<string, list<ScheduledTaxRate>> $schedules
+     * @return array<string, list<ScheduledTaxRate>>
+     */
+    private function sorted(array $schedules): array
+    {
+        foreach ($schedules as &$rates) {
+            usort($rates, static fn (ScheduledTaxRate $a, ScheduledTaxRate $b): int => [$a->since, $a->setByAdministrator] <=> [$b->since, $b->setByAdministrator]);
+        }
+
+        return $schedules;
+    }
+
+    /**
+     * @return BundledRates
+     */
+    private static function read(string $file): array
+    {
+        return require $file;
+    }
+}

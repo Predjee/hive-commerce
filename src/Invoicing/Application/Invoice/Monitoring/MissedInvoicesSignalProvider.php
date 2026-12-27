@@ -1,0 +1,33 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Yiggle\Hive\Invoicing\Application\Invoice\Monitoring;
+
+use Yiggle\Hive\Invoicing\Application\Invoice\MissedInvoices;
+use Yiggle\Hive\Processing\Application\Monitoring\ProcessingSignalProviderInterface;
+use Yiggle\Hive\Processing\Application\Monitoring\Signal;
+use Yiggle\Hive\Processing\Application\Monitoring\SignalStatus;
+
+/**
+ * Usually because a business detail is missing.
+ *
+ * @internal
+ */
+final readonly class MissedInvoicesSignalProvider implements ProcessingSignalProviderInterface
+{
+    public const string MISSED_INVOICES = 'missed_invoices';
+
+    public function __construct(
+        private MissedInvoices $missedInvoices,
+    ) {
+    }
+
+    #[\Override]
+    public function signals(\DateTimeImmutable $now): array
+    {
+        $missed = $this->missedInvoices->count();
+
+        return [Signal::counting(self::MISSED_INVOICES, $missed, SignalStatus::Warning)];
+    }
+}

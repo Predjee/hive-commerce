@@ -1,0 +1,35 @@
+{#- The A4 frame with its fixed zones; each block renders through its own template. Every value is escaped; never mark one as raw.
+    Blocks for a host: hive_invoice_styles (the stylesheet), hive_invoice_head (more in the head). -#}
+{% trans_default_domain 'yiggle_hive' %}
+<!DOCTYPE html>
+<html lang="{{ invoice.locale }}">
+<head>
+    <meta charset="utf-8">
+    <title>{{ invoice.title }} {{ invoice.number }}</title>
+    {% block hive_invoice_styles %}<style>{{ include('@YiggleHive/invoicing/invoice.css.twig') }}</style>{% endblock %}
+    {% block hive_invoice_head %}{% endblock %}
+</head>
+<body>
+{%- set footer -%}
+    {% for block in zones.footer %}{% include block.template with block.vars only %}{% endfor %}
+    {% if layout.footerText %}<p>{{ layout.footerText }}</p>{% endif %}
+{%- endset -%}
+{#- Fixed parts come first, so dompdf repeats them on every page. -#}
+<div class="hive-header">
+    <table class="hive-row"><tr>
+        <td class="hive-header-left">{% for block in zones.header_left %}{% include block.template with block.vars only %}{% endfor %}</td>
+        <td class="hive-header-right">{% for block in zones.header_right %}{% include block.template with block.vars only %}{% endfor %}</td>
+    </tr></table>
+</div>
+{% if footer|trim is not empty %}<div class="hive-footer">{{ footer }}</div>{% endif %}
+
+<table class="hive-row hive-first"><tr>
+    <td class="hive-address-window">{% for block in zones.address_window %}{% include block.template with block.vars only %}{% endfor %}</td>
+    <td class="hive-details">{% for block in zones.details %}{% include block.template with block.vars only %}{% endfor %}</td>
+</tr></table>
+
+<div class="hive-body">{% for block in zones.body %}{% include block.template with block.vars only %}{% endfor %}</div>
+<div class="hive-totals">{% for block in zones.totals %}{% include block.template with block.vars only %}{% endfor %}</div>
+<div class="hive-notes">{% for block in zones.notes %}{% include block.template with block.vars only %}{% endfor %}</div>
+</body>
+</html>

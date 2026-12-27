@@ -1,0 +1,42 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Yiggle\Hive\Discount\UserInterface\Controller\Admin;
+
+use Yiggle\Hive\Form\Application\Admin\FormAccessInterface;
+use Yiggle\Hive\Form\Application\Admin\GrantedForms;
+use Yiggle\Hive\Payment\Application\Admin\PaymentAdminKeys;
+
+/**
+ * A discount limited to forms needs the permission on every one of them; one for every form is governed by the payment
+ * security context alone.
+ *
+ * @internal
+ */
+final readonly class DiscountFormAccess
+{
+    public function __construct(
+        private FormAccessInterface $formAccess,
+        private GrantedForms $forms,
+    ) {
+    }
+
+    /**
+     * @return list<string>
+     */
+    public function deniedForms(string $permission): array
+    {
+        return $this->formAccess->deniedFormUuids(PaymentAdminKeys::SECURITY_CONTEXT, $permission);
+    }
+
+    /**
+     * @param list<string> $forms
+     */
+    public function require(array $forms, string $permission): void
+    {
+        foreach ($forms as $formUuid) {
+            $this->forms->require($formUuid, PaymentAdminKeys::SECURITY_CONTEXT, $permission);
+        }
+    }
+}

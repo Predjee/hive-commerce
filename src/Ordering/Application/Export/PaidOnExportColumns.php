@@ -1,0 +1,75 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Yiggle\Hive\Ordering\Application\Export;
+
+use Symfony\Contracts\Translation\TranslatorInterface;
+use Yiggle\Hive\Form\Domain\Model\FormInterface;
+use Yiggle\Hive\Ordering\Application\Order\OrdersOfSubmissionsInterface;
+use Yiggle\Hive\Ordering\Domain\Repository\OrderRepositoryInterface;
+use Yiggle\Hive\Payment\Domain\Repository\FormPaymentSettingsRepositoryInterface;
+use Yiggle\Hive\Shared\Application\Time\SiteClock;
+use Yiggle\Hive\Submission\Application\Export\SubmissionExportColumnsInterface;
+use Yiggle\Hive\Submission\Domain\Model\SubmissionInterface;
+
+/**
+ * Empty while it has not come in.
+ *
+ * @internal
+ */
+final readonly class PaidOnExportColumns implements SubmissionExportColumnsInterface
+{
+    private const string DOMAIN = 'yiggle_hive';
+
+    public function __construct(
+        private FormPaymentSettingsRepositoryInterface $paymentSettings,
+        private OrderRepositoryInterface $orders,
+        private OrdersOfSubmissionsInterface $ordersOfSubmissions,
+        private TranslatorInterface $translator,
+        private SiteClock $clock = new SiteClock(),
+    ) {
+    }
+
+    #[\Override]
+    public function headers(FormInterface $form): array
+    {
+        return $this->applies($form) ? [$this->header()] : [];
+    }
+
+    #[\Override]
+    public function cells(FormInterface $form, array $submissions): array
+    {
+        if ($submissions === [] || ! $this->applies($form)) {
+            return [];
+        }
+        $uuids = array_map(static fn (SubmissionInterface $submission): string => $submission->getUuid(), $submissions);
+        $orders = $this->ordersOfSubmissions->ordersOf($uuids);
+        $header = $this->header();
+
+        $cells = [];
+        foreach ($uuids as $uuid) {
+            $cells[$uuid] = [
+                $header => $this->day($orders[$uuid]?->getPaidAt()),
+            ];
+        }
+
+        return $cells;
+    }
+
+    private function day(?\DateTimeImmutable $paidAt): string
+    {
+        return $paidAt === null ? '' : $this->clock->dayOf($paidAt)->format('Y-m-d');
+    }
+
+    private function applies(FormInterface $form): bool
+    {
+        return $this->paymentSettings->settingsFor($form)->takesOfflinePayments()
+            && $this->orders->countByForm($form->getUuid()) > 0;
+    }
+
+    private function header(): string
+    {
+        return $this->translator->trans(self::DOMAIN . '.commerce.csv.paid_on', [], self::DOMAIN);
+    }
+}

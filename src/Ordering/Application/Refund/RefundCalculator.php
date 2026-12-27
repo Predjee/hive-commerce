@@ -1,0 +1,207 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Yiggle\Hive\Ordering\Application\Refund;
+
+use Yiggle\Hive\Ordering\Domain\Model\OrderInterface;
+use Yiggle\Hive\Ordering\Domain\Model\OrderLineInterface;
+use Yiggle\Hive\Ordering\Domain\Model\Refund;
+use Yiggle\Hive\Ordering\Domain\Model\RefundInterface;
+use Yiggle\Hive\Ordering\Domain\Model\RefundStatus;
+use Yiggle\Hive\Shared\Domain\Money\Money;
+
+/**
+ * From the stored order lines only. Each item is refunded at what the customer paid for it: its amount minus its share
+ * of the discount, with the VAT lowered the same way. Units are refunded at cumulative shares, so they add up to the
+ * line exactly; the refund that empties the order takes what is left, so all refunds add up to what was paid, to the
+ * cent.
+ *
+ * @phpstan-import-type RefundLine from Refund
+ * @internal
+ */
+final class RefundCalculator
+{
+    /**
+     * @param list<RefundInterface>          $earlier   the order's earlier refunds; failed ones and those of extra payments are ignored
+     * @param array<int, int>|null  $selection quantity per order line id; null refunds everything that is left
+     *
+     * @throws RefundNotPossible
+     */
+    public static function plan(OrderInterface $order, array $earlier, ?array $selection): RefundPlan
+    {
+        if (! $order->getState()->hasRefundableMoney()) {
+            throw RefundNotPossible::because(RefundNotPossible::NOT_PAID);
+        }
+
+        $refunded = self::refundedQuantities($earlier);
+        $items = PaidItems::of($order);
+        $selection ??= array_map(static fn (array $item): int => $item['line']->getQuantity() - ($refunded[$item['id']] ?? 0), $items);
+
+        $lines = self::lines($selection, $items, $refunded);
+        if ($lines === []) {
+            throw RefundNotPossible::because(RefundNotPossible::NOTHING_SELECTED);
+        }
+
+        $completes = array_all($items, static fn (array $item, int $id): bool => ($refunded[$id] ?? 0) === $item['line']->getQuantity());
+        $left = self::leftMinor($order, $earlier);
+        if ($completes) {
+            $lines = self::takeWhatIsOpen($order, $lines, $items, $earlier);
+        }
+
+        $amount = array_sum(array_column($lines, 'grossMinor'));
+        self::assertPossible($amount, $left);
+
+        return new RefundPlan(new Money($amount, $order->getCurrency()), $lines, $completes);
+    }
+
+    private static function assertPossible(int $amount, int $left): void
+    {
+        if ($amount === 0 && $left > 0) {
+            throw RefundNotPossible::because(RefundNotPossible::NOTHING_PAID);
+        }
+        if ($amount <= 0 || $amount > $left) {
+            throw RefundNotPossible::because(RefundNotPossible::MORE_THAN_LEFT);
+        }
+    }
+
+    /**
+     * Earlier refunds of an amount took money but no units, so the last refund takes what is open per line; the last
+     * line takes the rounding rest, so the order is refunded to the cent.
+     *
+     * @param non-empty-list<array{line: int, quantity: int, grossMinor: int, taxMinor: int}> $lines
+     * @param array<int, array{id: int, line: OrderLineInterface, grossMinor: int, taxMinor: int}> $items
+     * @param list<RefundInterface> $earlier
+     * @return non-empty-list<array{line: int, quantity: int, grossMinor: int, taxMinor: int}>
+     */
+    private static function takeWhatIsOpen(OrderInterface $order, array $lines, array $items, array $earlier): array
+    {
+        $open = self::openAmounts($items, $earlier);
+        foreach ($lines as $index => $line) {
+            $lines[$index]['grossMinor'] = $open[$line['line']]['grossMinor'];
+            $lines[$index]['taxMinor'] = $open[$line['line']]['taxMinor'];
+        }
+        $last = array_key_last($lines);
+        $lines[$last]['grossMinor'] += self::leftMinor($order, $earlier) - array_sum(array_column($lines, 'grossMinor'));
+        $tax = array_sum(array_map(static fn (OrderLineInterface $line): int => $line->getTaxMinor(), $order->getLines()));
+        $lines[$last]['taxMinor'] += $tax - self::earlierSum($earlier, 'taxMinor') - array_sum(array_column($lines, 'taxMinor'));
+
+        return $lines;
+    }
+
+    /**
+     * Pending refunds count as gone.
+     *
+     * @param list<RefundInterface> $earlier
+     */
+    public static function leftMinor(OrderInterface $order, array $earlier): int
+    {
+        return $order->getTotal()->minor - self::earlierSum($earlier, 'grossMinor');
+    }
+
+    /**
+     * Failed refunds left out.
+     *
+     * @param list<RefundInterface> $earlier
+     * @return array<int, int>
+     */
+    public static function refundedQuantities(array $earlier): array
+    {
+        $refunded = [];
+        foreach (self::counted($earlier) as $refund) {
+            foreach ($refund->getQuantities() as $line => $quantity) {
+                $refunded[$line] = ($refunded[$line] ?? 0) + $quantity;
+            }
+        }
+
+        return $refunded;
+    }
+
+    /**
+     * At cumulative shares of what was paid.
+     *
+     * @param array<int, int> $selection
+     * @param array<int, array{id: int, line: OrderLineInterface, grossMinor: int, taxMinor: int}> $items
+     * @param array<int, int> $refunded the quantity refunded so far per line id; gains this refund's quantities
+     * @return list<array{line: int, quantity: int, grossMinor: int, taxMinor: int}>
+     */
+    private static function lines(array $selection, array $items, array &$refunded): array
+    {
+        $lines = [];
+        foreach ($selection as $id => $quantity) {
+            if ($quantity === 0) {
+                continue;
+            }
+            $item = $items[$id] ?? throw RefundNotPossible::because(RefundNotPossible::UNKNOWN_LINE);
+            $before = $refunded[$id] ?? 0;
+            $total = $item['line']->getQuantity();
+            if ($quantity < 0 || $before + $quantity > $total) {
+                throw RefundNotPossible::because(RefundNotPossible::MORE_THAN_LEFT);
+            }
+            $lines[] = [
+                'line' => $id,
+                'quantity' => $quantity,
+                'grossMinor' => self::share($item['grossMinor'], $before + $quantity, $total) - self::share($item['grossMinor'], $before, $total),
+                'taxMinor' => self::share($item['taxMinor'], $before + $quantity, $total) - self::share($item['taxMinor'], $before, $total),
+            ];
+            $refunded[$id] = $before + $quantity;
+        }
+
+        return $lines;
+    }
+
+    /**
+     * @param array<int, array{id: int, line: OrderLineInterface, grossMinor: int, taxMinor: int}> $items
+     * @param list<RefundInterface> $earlier
+     * @return array<int, array{grossMinor: int, taxMinor: int}>
+     */
+    public static function openAmounts(array $items, array $earlier): array
+    {
+        $open = array_map(static fn (array $item): array => [
+            'grossMinor' => $item['grossMinor'],
+            'taxMinor' => $item['taxMinor'],
+        ], $items);
+        foreach (self::counted($earlier) as $refund) {
+            foreach ($refund->getLines() as $line) {
+                if (isset($open[$line['line']])) {
+                    $open[$line['line']]['grossMinor'] -= $line['grossMinor'];
+                    $open[$line['line']]['taxMinor'] -= $line['taxMinor'];
+                }
+            }
+        }
+
+        return $open;
+    }
+
+    /**
+     * @param list<RefundInterface>                $earlier
+     * @param 'grossMinor'|'taxMinor'     $amount
+     */
+    private static function earlierSum(array $earlier, string $amount): int
+    {
+        $sum = 0;
+        foreach (self::counted($earlier) as $refund) {
+            $sum += array_sum(array_column($refund->getLines(), $amount));
+        }
+
+        return $sum;
+    }
+
+    /**
+     * @param list<RefundInterface> $refunds
+     *
+     * @return list<RefundInterface>
+     */
+    private static function counted(array $refunds): array
+    {
+        return array_values(array_filter(
+            $refunds,
+            static fn (RefundInterface $refund): bool => $refund->getStatus() !== RefundStatus::Failed && ! $refund->isOfExtraPayment(),
+        ));
+    }
+
+    private static function share(int $cents, int $units, int $of): int
+    {
+        return intdiv($cents * $units, $of);
+    }
+}

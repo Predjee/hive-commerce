@@ -1,0 +1,34 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Yiggle\Hive\Ordering\Application\ExtraPayment;
+
+use Yiggle\Hive\Form\Domain\Model\FormInterface;
+use Yiggle\Hive\Notification\Application\Mail\Composition\StatusMailOccasion;
+use Yiggle\Hive\Notification\Application\Mail\Port\MailContextProviderInterface;
+use Yiggle\Hive\Ordering\Application\Admin\ExtraPayment\ExtraPaymentKind;
+use Yiggle\Hive\Submission\Domain\Model\SubmissionInterface;
+
+/**
+ * So the organisation's mail can say it came in.
+ *
+ * @internal
+ */
+final readonly class ExtraPaymentMailContextProvider implements MailContextProviderInterface
+{
+    public function __construct(
+        private ExtraPaymentsInterface $extraPayments,
+    ) {
+    }
+
+    #[\Override]
+    public function context(FormInterface $form, SubmissionInterface $submission, ?StatusMailOccasion $statusMail): array
+    {
+        $extra = $statusMail === null && $this->extraPayments->ofSubmissions([$submission->getUuid()]) !== [];
+
+        return [
+            'extraPayment' => $extra ? ExtraPaymentKind::of($submission)->value : null,
+        ];
+    }
+}

@@ -1,0 +1,20 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Yiggle\Hive\Ordering\Domain\Event;
+
+use Yiggle\Hive\Ordering\Domain\Model\OrderInterface;
+
+/**
+ * Dispatched synchronously once per order, after the submission's created event.
+ *
+ * @api
+ */
+final readonly class OrderPlacedEvent
+{
+    public function __construct(
+        public OrderInterface $order,
+    ) {
+    }
+}

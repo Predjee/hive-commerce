@@ -1,0 +1,101 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Yiggle\Hive\Tax\Application;
+
+use Yiggle\Hive\Form\Application\OptionSource\OptionSourcesInterface;
+use Yiggle\Hive\Form\Domain\Model\Field;
+use Yiggle\Hive\Form\Domain\Model\FieldConfig;
+use Yiggle\Hive\Form\Domain\Model\FormInterface;
+use Yiggle\Hive\Ordering\Application\OrderLine\OrderLineSourceRegistry;
+use Yiggle\Hive\Payment\Domain\Repository\FormPaymentSettingsRepositoryInterface;
+use Yiggle\Hive\Shared\Domain\Tax\TaxCategory;
+
+/**
+ * The kinds of tax the prices of a form can carry: its fixed amount, its fields and what its order lines sell.
+ *
+ * @internal
+ */
+final readonly class FormTaxCategories
+{
+    public function __construct(
+        private OptionSourcesInterface $optionSources,
+        private OrderLineSourceRegistry $lineSources,
+        private FormPaymentSettingsRepositoryInterface $paymentSettings,
+    ) {
+    }
+
+    /**
+     * @return list<TaxCategory>
+     */
+    public function of(FormInterface $form): array
+    {
+        $categories = [...$this->lineSources->taxCategoriesOf($form->getKind()), ...$this->ofFixedAmount($form), ...$this->onFields($form)];
+
+        return array_values(array_filter(
+            TaxCategory::cases(),
+            static fn (TaxCategory $category): bool => \in_array($category, $categories, true),
+        ));
+    }
+
+    /**
+     * @return list<TaxCategory>
+     */
+    private function ofFixedAmount(FormInterface $form): array
+    {
+        $fixed = $this->paymentSettings->settingsFor($form)->getFixedAmountWithTax();
+        $category = $fixed->taxCategory();
+
+        return $fixed->amount() === null || $category === null ? [] : [$category];
+    }
+
+    /**
+     * @return list<TaxCategory>
+     */
+    private function onFields(FormInterface $form): array
+    {
+        $categories = [];
+        foreach ($form->getSteps() as $step) {
+            foreach ($step->getStepFields() as $stepField) {
+                $categories = [...$categories, ...$this->ofField($stepField->getField())];
+            }
+        }
+
+        return $categories;
+    }
+
+    /**
+     * @return list<TaxCategory>
+     */
+    private function ofField(Field $field): array
+    {
+        $categories = self::fromConfig($field->getConfig());
+        $source = $field->getOptionSource();
+        foreach ($source === null ? [] : $this->optionSources->options($source) as $option) {
+            if ($option->taxCategory !== null) {
+                $categories[] = $option->taxCategory;
+            }
+        }
+
+        return $categories;
+    }
+
+    /**
+     * @param array<mixed> $config
+     * @return list<TaxCategory>
+     */
+    private static function fromConfig(array $config): array
+    {
+        $categories = [];
+        $own = TaxCategory::fromConfig($config[TaxCategory::CONFIG_KEY] ?? null);
+        if ($own !== null) {
+            $categories[] = $own;
+        }
+        foreach (FieldConfig::of($config)->rowFields() as $row) {
+            $categories = [...$categories, ...self::fromConfig($row)];
+        }
+
+        return $categories;
+    }
+}

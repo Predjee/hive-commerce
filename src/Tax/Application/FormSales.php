@@ -1,0 +1,108 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Yiggle\Hive\Tax\Application;
+
+use Yiggle\Hive\Form\Application\OptionSource\OptionSourcesInterface;
+use Yiggle\Hive\Form\Domain\Model\Field;
+use Yiggle\Hive\Form\Domain\Model\FieldConfig;
+use Yiggle\Hive\Form\Domain\Model\FormInterface;
+use Yiggle\Hive\Ordering\Application\OrderLine\OrderLineSourceRegistry;
+use Yiggle\Hive\Ordering\Domain\Model\Buyers;
+use Yiggle\Hive\Ordering\Domain\Repository\ShopSettingsRepositoryInterface;
+use Yiggle\Hive\Payment\Domain\Repository\FormPaymentSettingsRepositoryInterface;
+use Yiggle\Hive\Shared\Domain\Tax\SupplyKind;
+use Yiggle\Hive\Tax\Domain\Model\SalesRegion;
+
+/**
+ * A price without a kind sells admission; a form with order line sources may sell every kind.
+ *
+ * @internal
+ */
+final readonly class FormSales
+{
+    public function __construct(
+        private FormPaymentSettingsRepositoryInterface $paymentSettings,
+        private ShopSettingsRepositoryInterface $shopSettings,
+        private OptionSourcesInterface $optionSources,
+        private OrderLineSourceRegistry $lineSources,
+    ) {
+    }
+
+    public function of(FormInterface $form): Sales
+    {
+        return new Sales(
+            $this->buyersOf($form),
+            $this->paymentSettings->settingsFor($form)->getSalesRegion() ?? $this->shopSettings->find()?->tax()->salesRegion() ?? SalesRegion::HomeCountry,
+            $this->kinds($form),
+        );
+    }
+
+    public function buyersOf(FormInterface $form): Buyers
+    {
+        return $this->paymentSettings->settingsFor($form)->getBuyers() ?? $this->shopSettings->find()?->tax()->buyers() ?? Buyers::Consumers;
+    }
+
+    /**
+     * @return non-empty-list<SupplyKind>
+     */
+    private function kinds(FormInterface $form): array
+    {
+        if ($this->lineSources->servesKind($form->getKind())) {
+            return SupplyKind::cases();
+        }
+
+        $kinds = [];
+        foreach ($form->getSteps() as $step) {
+            foreach ($step->getStepFields() as $stepField) {
+                $kinds = [...$kinds, ...$this->fieldKinds($stepField->getField())];
+            }
+        }
+
+        $sold = [SupplyKind::Admission];
+        foreach (SupplyKind::cases() as $kind) {
+            if ($kind !== SupplyKind::Admission && \in_array($kind, $kinds, true)) {
+                $sold[] = $kind;
+            }
+        }
+
+        return $sold;
+    }
+
+    /**
+     * What the field's own settings sell, and what the options of its source sell.
+     *
+     * @return list<SupplyKind>
+     */
+    private function fieldKinds(Field $field): array
+    {
+        $kinds = self::fromConfig($field->getConfig());
+        $source = $field->getOptionSource();
+        foreach ($source === null ? [] : $this->optionSources->options($source) as $option) {
+            if ($option->supplyKind !== null) {
+                $kinds[] = $option->supplyKind;
+            }
+        }
+
+        return $kinds;
+    }
+
+    /**
+     * @param array<mixed> $config
+     * @return list<SupplyKind>
+     */
+    private static function fromConfig(array $config): array
+    {
+        $kinds = [];
+        $own = SupplyKind::fromConfig($config[SupplyKind::CONFIG_KEY] ?? null);
+        if ($own !== null) {
+            $kinds[] = $own;
+        }
+        foreach (FieldConfig::of($config)->rowFields() as $row) {
+            $kinds = [...$kinds, ...self::fromConfig($row)];
+        }
+
+        return $kinds;
+    }
+}

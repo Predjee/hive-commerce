@@ -1,0 +1,76 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Yiggle\Hive\Ordering\UserInterface\Controller\Admin\OfflinePayment;
+
+use Sulu\Component\Security\Authorization\PermissionTypes;
+use Symfony\Component\HttpFoundation\JsonResponse;
+use Symfony\Component\HttpFoundation\Request;
+use Symfony\Component\HttpKernel\Attribute\AsController;
+use Symfony\Component\HttpKernel\Attribute\MapRequestPayload;
+use Symfony\Component\Routing\Attribute\Route;
+use Yiggle\Hive\Notification\Application\Mail\Port\ConfirmationResenderInterface;
+use Yiggle\Hive\Ordering\Application\Admin\Input\ReceiveOfflinePaymentInput;
+use Yiggle\Hive\Ordering\Application\Admin\Message\ReceiveOfflinePaymentMessage;
+use Yiggle\Hive\Ordering\Domain\Model\OrderInterface;
+use Yiggle\Hive\Ordering\Domain\Model\OrderState;
+use Yiggle\Hive\Ordering\Domain\Model\ReceivedPayment;
+use Yiggle\Hive\Ordering\UserInterface\Controller\Admin\AdminAnswers;
+use Yiggle\Hive\Ordering\UserInterface\Controller\Admin\GrantedOrders;
+use Yiggle\Hive\Shared\Application\Admin\Security\RequiresPermission;
+use Yiggle\Hive\Shared\UserInterface\Admin\AdminCommands;
+use Yiggle\Hive\Submission\Application\Admin\SubmissionAdminKeys;
+
+/**
+ * @internal Marks an order paid, or partly paid, as a message over `sulu_message_bus`.
+ */
+#[AsController]
+final readonly class ReceiveOfflinePaymentAdminController
+{
+    public function __construct(
+        private GrantedOrders $orders,
+        private AdminAnswers $answers,
+        private InvoiceOnPayment $invoices,
+        private ConfirmationResenderInterface $confirmations,
+        private AdminCommands $commands,
+    ) {
+    }
+
+    #[Route(OfflinePaymentOptionsAdminController::PATH, name: 'hive_offline_payment', methods: ['POST'])]
+    #[RequiresPermission(SubmissionAdminKeys::SECURITY_CONTEXT, PermissionTypes::EDIT)]
+    public function __invoke(string $uuid, #[MapRequestPayload] ReceiveOfflinePaymentInput $input, Request $request): JsonResponse
+    {
+        $order = $this->orders->forSubmissionEditor($uuid);
+
+        $payment = $this->commands->send(new ReceiveOfflinePaymentMessage($uuid, $input->day(), $input->amount));
+
+        return new JsonResponse([
+            'message' => implode(' ', $this->messages($order, $payment, $input->sendInvoice, $request->getLocale())),
+        ]);
+    }
+
+    /**
+     * @return list<string>
+     */
+    private function messages(OrderInterface $order, mixed $payment, bool $sendInvoice, string $locale): array
+    {
+        $received = $payment instanceof ReceivedPayment ? $payment->getAmountMinor() : 0;
+        if ($order->getState() !== OrderState::Paid) {
+            return [$this->answers->trans('yiggle_hive.commerce.offline_payment.received', [
+                '%amount%' => $this->answers->amount($received, $order->getCurrency(), $locale),
+                '%open%' => $this->answers->amount($order->getOpenAmount()->minor, $order->getCurrency(), $locale),
+            ], $locale)];
+        }
+
+        $messages = [$this->answers->trans('yiggle_hive.commerce.offline_payment.done', [
+            '%amount%' => $this->answers->amount($order->getTotal()->minor, $order->getCurrency(), $locale),
+        ], $locale)];
+        if ($payment instanceof ReceivedPayment && $sendInvoice && $this->invoices->sends($order)) {
+            $result = $this->confirmations->resend($order->getSubmission());
+            $messages[] = $this->answers->trans('yiggle_hive.submission.inbox.resend.' . $result->value, [], $locale);
+        }
+
+        return $messages;
+    }
+}

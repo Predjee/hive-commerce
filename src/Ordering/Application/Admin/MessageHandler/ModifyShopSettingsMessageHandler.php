@@ -1,0 +1,105 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Yiggle\Hive\Ordering\Application\Admin\MessageHandler;
+
+use Psr\Clock\ClockInterface;
+use Symfony\Component\Messenger\Attribute\AsMessageHandler;
+use Symfony\Contracts\EventDispatcher\EventDispatcherInterface;
+use Yiggle\Hive\Ordering\Application\Admin\Message\ModifyShopSettingsMessage;
+use Yiggle\Hive\Ordering\Application\Admin\OrderingActivity;
+use Yiggle\Hive\Ordering\Application\Admin\OrderingActivityLogInterface;
+use Yiggle\Hive\Ordering\Application\Admin\Shop\ShopSettingsAlertInterface;
+use Yiggle\Hive\Ordering\Application\Admin\Shop\ShopSettingsDataMapper;
+use Yiggle\Hive\Ordering\Application\Admin\Shop\ShopSettingsSummaries;
+use Yiggle\Hive\Ordering\Domain\Event\BusinessDetailsCompletedEvent;
+use Yiggle\Hive\Ordering\Domain\Model\ShopSettings;
+use Yiggle\Hive\Ordering\Domain\Repository\ShopSettingsRepositoryInterface;
+
+/**
+ * Both the old and the new invoice address get the alert, so moving it is noticed. Completing the business details is
+ * announced, so the invoices missed meanwhile are issued.
+ *
+ * @internal
+ */
+#[AsMessageHandler(bus: 'sulu_message_bus')]
+final readonly class ModifyShopSettingsMessageHandler
+{
+    /**
+     * Settings where money goes: a change of one alerts the invoice address.
+     */
+    private const array SENSITIVE = ['bankAccount', 'taxNumber', 'chargesTax', 'checkVatNumbers', 'aboveEuThreshold', 'vatRegistrationsOutsideEu', 'invoiceEmail'];
+
+    public function __construct(
+        private ShopSettingsRepositoryInterface $repository,
+        private ShopSettingsDataMapper $mapper,
+        private OrderingActivityLogInterface $activityLog,
+        private ShopSettingsAlertInterface $alert,
+        private ClockInterface $clock,
+        private EventDispatcherInterface $events,
+    ) {
+    }
+
+    public function __invoke(ModifyShopSettingsMessage $message): ShopSettings
+    {
+        $settings = $this->repository->find();
+        if ($settings === null) {
+            $settings = new ShopSettings();
+            $this->repository->add($settings);
+        }
+
+        $before = $settings->values();
+        $wasComplete = ShopSettingsSummaries::missingDetails($settings) === [];
+        $this->mapper->apply($settings, $message->data);
+        $changes = self::changes($before, $settings->values());
+        if ($changes === []) {
+            return $settings;
+        }
+
+        $settings->touch($this->clock->now());
+        $this->activityLog->record(OrderingActivity::shopSettingsModified($settings, $changes));
+        $this->alertSensitive($changes, $before['invoiceEmail'] ?? null, $settings);
+        if (! $wasComplete && ShopSettingsSummaries::missingDetails($settings) === []) {
+            $this->events->dispatch(new BusinessDetailsCompletedEvent());
+        }
+
+        return $settings;
+    }
+
+    /**
+     * Both the old and the new invoice address hear of it, so a takeover of the address does not go unnoticed.
+     *
+     * @param array<string, mixed> $changes
+     */
+    private function alertSensitive(array $changes, mixed $oldInvoiceEmail, ShopSettings $settings): void
+    {
+        $sensitive = array_values(array_intersect(self::SENSITIVE, array_keys($changes)));
+        $recipients = array_values(array_unique(array_filter(
+            [$oldInvoiceEmail, $settings->invoicing()->invoiceEmail()],
+            static fn (mixed $email): bool => \is_string($email) && $email !== '',
+        )));
+        $this->alert->sensitiveSettingsChanged($sensitive, $recipients);
+    }
+
+    /**
+     * @param array<string, string|int|bool|null> $before
+     * @param array<string, string|int|bool|null> $after
+     *
+     * @return array<string, array{old: string|int|bool|null, new: string|int|bool|null}>
+     */
+    private static function changes(array $before, array $after): array
+    {
+        $changes = [];
+        foreach ($after as $setting => $value) {
+            if (($before[$setting] ?? null) !== $value) {
+                $changes[$setting] = [
+                    'old' => $before[$setting] ?? null,
+                    'new' => $value,
+                ];
+            }
+        }
+
+        return $changes;
+    }
+}
